@@ -1,3 +1,4 @@
 # Keyboard DM desktop runtime dependencies
 PySide6
 pyserial
+esptool>=4.7,<5

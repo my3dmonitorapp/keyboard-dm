@@ -15,6 +15,7 @@ from .esp32_gpio import PinRole, get_gpio_profile, validate_gpio_pin
 from .serialization import stable_json_bytes, verify_firmware_config_crc
 
 PROTOCOL_VERSION = "0.1"
+ACTIVE_PROTOCOL_VERSION = 1
 MAX_LINE_BYTES = 1536
 MAX_RAW_CHUNK_BYTES = 1024
 MAX_UPLOAD_BYTES = 8192
@@ -167,7 +168,8 @@ def verify_firmware_identity(
             f"{transport_kind} is for {capable_board}, selected target is {selected_chip_class}",
         )
     version = client.version()
-    if version.get("protocol") != PROTOCOL_VERSION or version.get("active_protocol") != 1:
+    if (version.get("protocol") != PROTOCOL_VERSION
+            or version.get("active_protocol") != ACTIVE_PROTOCOL_VERSION):
         raise FirmwareProtocolError(
             "unsupported_protocol", "firmware protocol 0.1 (active protocol 1) is required"
         )
@@ -257,7 +259,9 @@ class InMemoryFirmwareProtocol:
             return self._error("", "bad_version_or_envelope")
         if set(request) - {"version", "id", "cmd", "params", "crc32"}:
             return self._error(request_id, "bad_version_or_envelope")
-        if request.get("version", PROTOCOL_VERSION) not in {PROTOCOL_VERSION, 1}:
+        if request.get("version", PROTOCOL_VERSION) not in {
+            PROTOCOL_VERSION, ACTIVE_PROTOCOL_VERSION
+        }:
             return self._error(request_id, "bad_version_or_envelope")
         command = request.get("cmd")
         params = request.get("params")
@@ -285,7 +289,7 @@ class InMemoryFirmwareProtocol:
         if command == "version" and not params:
             return {
                 "protocol": PROTOCOL_VERSION,
-                "active_protocol": 1,
+                "active_protocol": ACTIVE_PROTOCOL_VERSION,
                 "board": self.profile,
             }
         if command in {"config_status", "boot_status"} and not params:

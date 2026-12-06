@@ -23,6 +23,7 @@ from .esptool_adapter import (
     PortInfo,
     check_compatibility,
 )
+from .fw_protocol_client import ACTIVE_PROTOCOL_VERSION
 from .manifest import FirmwareManifest, verify_file_sha256
 
 __all__ = [
@@ -35,7 +36,7 @@ __all__ = [
 ]
 
 #: Protocol version announced by the F2 firmware after successful flash.
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = ACTIVE_PROTOCOL_VERSION
 
 #: F2 firmware command the app polls after reconnection to verify the
 #: flashed image (response carries the protocol version byte).
@@ -128,6 +129,8 @@ class InstallOutcome:
     recovery: str = ""
     backup_path: str | None = None
     protocol_version: int | None = None
+    warnings: tuple[str, ...] = ()
+    reconnect_verified: bool = False
 
 
 class InstallerEngine:
@@ -261,6 +264,15 @@ class InstallerEngine:
                 )
 
         self._set(InstallerState.BACKING_UP, backup_name or "")
+        if not self._is_mock:
+            self._gate.require_read_only(False)
+            authorize = getattr(self._backend, "authorize", None)
+            if authorize is None:
+                raise InstallerError(
+                    "real flash backend does not expose an authorization gate",
+                    recovery="use the supported RealFlashBackend implementation",
+                )
+            authorize(self._gate.auth_token)
         backup_path, backup_digest = self._make_backup(port, chip, manifest, backup_name)
 
         self._set(InstallerState.FLASHING, "")
@@ -269,14 +281,21 @@ class InstallerEngine:
             images.append((image.offset, self._artifacts(image.file_name)))
         progress = self._flash_progress
         self._gate.require_mutation_allowed(self._is_mock)
-        self._backend.write_flash(port, images, progress)
+        self._backend.write_flash(
+            port,
+            images,
+            progress,
+            flash_mode=manifest.flash_mode,
+            flash_freq=manifest.flash_freq,
+            flash_size=manifest.flash_size,
+        )
 
         self._set(InstallerState.VERIFYING_FLASH, "")
         self._gate.require_mutation_allowed(self._is_mock)
         for image in manifest.images:
             readout = self._backend.read_flash(
-                port, image.offset + image.size_bytes
-            )[image.offset : image.offset + image.size_bytes]
+                port, image.size_bytes, offset=image.offset
+            )
             expected = self._artifacts(image.file_name)
             if not _segments_equal(readout, expected):
                 raise InstallerError(
@@ -286,7 +305,34 @@ class InstallerEngine:
                 )
 
         self._set(InstallerState.RECONNECTING, "")
-        version_byte = self._reconnect_probe(port)
+        try:
+            version_byte = self._reconnect_probe(port)
+        except Exception as exc:
+            warning = (
+                "firmware was written and verified, but the device did not "
+                f"respond after reconnect: {exc}"
+            )
+            self._set(InstallerState.DONE, "reconnect not verified")
+            return InstallOutcome(
+                InstallerState.DONE,
+                "installation complete with warning",
+                backup_path=str(backup_path),
+                warnings=(warning,),
+                reconnect_verified=False,
+            )
+        if version_byte is None:
+            warning = (
+                "firmware was written and verified, but the device was absent "
+                "after reconnect"
+            )
+            self._set(InstallerState.DONE, "reconnect not verified")
+            return InstallOutcome(
+                InstallerState.DONE,
+                "installation complete with warning",
+                backup_path=str(backup_path),
+                warnings=(warning,),
+                reconnect_verified=False,
+            )
         version, ok = detect_protocol_version(version_byte)
         if not ok:
             raise InstallerError(
@@ -301,6 +347,7 @@ class InstallerEngine:
             "installation complete",
             backup_path=str(backup_path),
             protocol_version=version,
+            reconnect_verified=True,
         )
 
     def _make_backup(

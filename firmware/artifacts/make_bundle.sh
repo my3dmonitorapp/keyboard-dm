@@ -3,25 +3,20 @@ set -euo pipefail
 
 repo_dir=$(cd "$(dirname "$0")/../.." && pwd)
 artifact_dir="$repo_dir/firmware/artifacts"
-build_dir="$repo_dir/build"
-source_commit=fe17403765c9348e5f053ecd5e89acd010eaa6e7
-build_date=2026-10-22
+source_commit=$(git -C "$repo_dir" rev-parse HEAD)
+build_date=$(date -u -d "@$(git -C "$repo_dir" show -s --format=%ct HEAD)" +%Y-%m-%d)
 version=f3.0.0
+
+if [[ "${1:-}" == "--verify" ]]; then
+    exec python3 "$repo_dir/scripts/verify_artifacts.py"
+fi
+if [[ $# -ne 0 ]]; then
+    echo "usage: $0 [--verify]" >&2
+    exit 2
+fi
 
 sha() { sha256sum "$1" | cut -d ' ' -f 1; }
 size() { stat -c %s "$1"; }
-copy_family() {
-    local family=$1
-    mkdir -p "$artifact_dir/$family"
-    cp "$build_dir/$family/bootloader/bootloader.bin" "$artifact_dir/$family/bootloader.bin"
-    cp "$build_dir/$family/partition_table/partition-table.bin" "$artifact_dir/$family/partition-table.bin"
-    cp "$build_dir/$family/kbdm_$family.bin" "$artifact_dir/$family/kbdm_$family.bin"
-    cp "$build_dir/$family/kbdm_$family.elf" "$artifact_dir/$family/kbdm_$family.elf"
-}
-
-copy_family esp32
-copy_family esp32c3
-
 write_manifest() {
     local family=$1 boot_offset=$2 flash_freq=$3
     local boot="$artifact_dir/$family/bootloader.bin"
@@ -64,9 +59,10 @@ write_manifest esp32c3 0 80m
     printf 'Source commit: %s\n' "$source_commit"
     printf 'Build date: %s\n' "$build_date"
     printf 'Version: %s\n' "$version"
-    printf 'Verification: compile-only; no physical device I/O; not hardware-tested.\n'
-    printf 'Checksums below cover every generated payload file; BUNDLE.txt is excluded to avoid a self-referential digest.\n\n'
-    find "$artifact_dir" -type f ! -name BUNDLE.txt -printf '%P\n' \
+    printf 'Verification: reproducible build; compile-only; no physical device I/O; not hardware-tested.\n'
+    printf 'A later reproducible rebuild can be checked against the committed manifests.\n'
+    printf 'Checksums below cover every committed bundle file; BUNDLE.txt is excluded to avoid a self-referential digest.\n\n'
+    find "$artifact_dir" -type f ! -name BUNDLE.txt ! -name '*.elf' -printf '%P\n' \
         | LC_ALL=C sort \
         | while IFS= read -r relative; do
             printf '%s  %s\n' "$(sha "$artifact_dir/$relative")" "$relative"

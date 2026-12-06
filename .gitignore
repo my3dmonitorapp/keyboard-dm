@@ -5,7 +5,6 @@
 dist/
 __pycache__/
 *.pyc
-firmware/artifacts/**/*.bin
 firmware/artifacts/**/*.elf
 profiles/*.bak
 
@@ -13,7 +12,6 @@ profiles/*.bak
 profiles/
 test.json
 trial
-firmware/artifacts/**/*.bin
 firmware/artifacts/**/*.elf
 build/
 firmware/sdkconfig

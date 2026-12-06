@@ -9,13 +9,14 @@ Design rules:
   * Validation is strict; failures raise :class:`ManifestValidationError`.
   * Reference artifacts are compile-verified only, never labelled
     hardware-tested.
-  * No I/O here: hash checking of actual files lives in the installer.
+  * Packaged manifests and payloads are resolved in source and onefile builds.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -29,6 +30,11 @@ __all__ = [
     "manifest_from_dict",
     "FLASH_SIZES_BYTES",
     "KNOWN_REFERENCE_ARTIFACTS",
+    "default_artifact_dir",
+    "artifact_source_for_manifest",
+    "manifest_load_error",
+    "lookup_reference",
+    "verify_file_sha256",
 ]
 
 
@@ -185,54 +191,38 @@ def load_manifest(path: str | Path) -> FirmwareManifest:
     return manifest_from_dict(data)
 
 
-def _ref(name: str, version: str, family: str, size: str, mode: str, freq: str,
-         images: tuple[Mapping[str, Any], ...]) -> dict[str, Any]:
-    return {
-        "schema": "keyboard-dm/firmware-manifest/1",
-        "name": name,
-        "version": version,
-        "chip_family": family,
-        "flash_size": size,
-        "flash_mode": mode,
-        "flash_freq": freq,
-        "images": [dict(img) for img in images],
-    }
+def default_artifact_dir() -> Path:
+    """Return the bundled artifact root in a checkout or PyInstaller app."""
+
+    bundle_root = getattr(sys, "_MEIPASS", None)
+    if bundle_root is not None:
+        return Path(bundle_root) / "firmware" / "artifacts"
+    return Path(__file__).resolve().parents[1] / "firmware" / "artifacts"
 
 
-#: Reference artifacts from a clean RTX rebuild on 2026-10-22 using ESP-IDF
-#: v5.1.6 and firmware source at commit fe17403. Compile-verified only; NOT
-#: hardware-tested and NOT bit-exact reproducible against the original F2.1
-#: build because of build-configuration drift. Kept in-repo (no device data).
-KNOWN_REFERENCE_ARTIFACTS: tuple[FirmwareManifest, ...] = (
-    manifest_from_dict(_ref(
-        "kbdm-esp32", "f3.0.0", "esp32", "4MB", "dio", "40m",
-        (
-            {"file_name": "bootloader.bin", "offset": 0x1000, "sha256":
-             "043a925b8f35280a9ba6c3e83e81554d1408fd655abef70dcc105d2b6d7b034e",
-             "size_bytes": 26784},
-            {"file_name": "partition-table.bin", "offset": 0x8000, "sha256":
-             "a11982a2601a607baadac94c0f21fdb7fdbf910249ed5ba58af40be62c2ee98a",
-             "size_bytes": 3072},
-            {"file_name": "kbdm_esp32.bin", "offset": 0x10000, "sha256":
-             "36d2844e9d4c6730aff1b3ac4bff1e354ec2b5fdd12812694d3dfbd3a7716ee4",
-             "size_bytes": 786480},
-        ),
-    )),
-    manifest_from_dict(_ref(
-        "kbdm-esp32c3", "f3.0.0", "esp32c3", "4MB", "dio", "80m",
-        (
-            {"file_name": "bootloader.bin", "offset": 0x0, "sha256":
-             "9d008db00d5052caf3bdb3038e88e39bdecf87a8861425067eb18eb2d5453641",
-             "size_bytes": 20368},
-            {"file_name": "partition-table.bin", "offset": 0x8000, "sha256":
-             "a11982a2601a607baadac94c0f21fdb7fdbf910249ed5ba58af40be62c2ee98a",
-             "size_bytes": 3072},
-            {"file_name": "kbdm_esp32c3.bin", "offset": 0x10000, "sha256":
-             "24d1c4e991979b3581e44cec61e41645febe87221aee66dc8f4b2df3017287e8",
-             "size_bytes": 851840},
-        ),
-    )),
-)
+def _load_packaged_manifests() -> tuple[FirmwareManifest, ...]:
+    manifest_dir = default_artifact_dir() / "manifests"
+    paths = sorted(manifest_dir.glob("kbdm-*.json"))
+    if not paths:
+        raise ManifestValidationError(
+            f"no packaged firmware manifests found in {manifest_dir}"
+        )
+    return tuple(load_manifest(path) for path in paths)
+
+
+_MANIFEST_LOAD_ERROR: str | None = None
+
+try:
+    KNOWN_REFERENCE_ARTIFACTS: tuple[FirmwareManifest, ...] = _load_packaged_manifests()
+except ManifestValidationError as exc:  # missing/unreadable bundle data
+    KNOWN_REFERENCE_ARTIFACTS = ()
+    _MANIFEST_LOAD_ERROR = str(exc)
+
+
+def manifest_load_error() -> str | None:
+    """Return why the packaged manifests are unavailable, if they are."""
+
+    return _MANIFEST_LOAD_ERROR
 
 
 def lookup_reference(name: str) -> FirmwareManifest | None:
@@ -252,5 +242,44 @@ def verify_file_sha256(path: str | Path, expected_sha256: str) -> bool:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest() == expected_sha256.lower()
+
+
+def artifact_source_for_manifest(
+    manifest: FirmwareManifest,
+    artifact_dir: str | Path | None = None,
+):
+    """Return a callable loading verified payload bytes for ``manifest``."""
+
+    root = Path(artifact_dir) if artifact_dir is not None else default_artifact_dir()
+    family_dir = root / manifest.chip_family
+
+    def load(file_name: str) -> bytes:
+        try:
+            image = manifest.image(file_name)
+        except KeyError as exc:
+            raise FileNotFoundError(
+                f"payload {file_name!r} is not listed by {manifest.name}"
+            ) from exc
+        path = family_dir / file_name
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(
+                f"firmware payload is missing: {path}"
+            ) from exc
+        if len(data) != image.size_bytes:
+            raise ValueError(
+                f"firmware payload {path} is corrupt: size {len(data)}, "
+                f"expected {image.size_bytes}"
+            )
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != image.sha256:
+            raise ValueError(
+                f"firmware payload {path} is corrupt: SHA-256 {digest}, "
+                f"expected {image.sha256}"
+            )
+        return data
+
+    return load
 
 

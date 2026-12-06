@@ -21,7 +21,12 @@ from PySide6.QtWidgets import (
 from .backup import default_backup_root, verify_backup_file
 from .esptool_adapter import FlashBackend, MockFlashBackend, PortInfo
 from .installer import InstallOutcome, InstallerEngine, InstallerState, SafetyGate
-from .manifest import FirmwareManifest, KNOWN_REFERENCE_ARTIFACTS
+from .manifest import (
+    FirmwareManifest,
+    KNOWN_REFERENCE_ARTIFACTS,
+    artifact_source_for_manifest,
+    manifest_load_error,
+)
 
 __all__ = ["InstallerPanel"]
 
@@ -114,7 +119,7 @@ class InstallerPanel(QFrame):
         self._engine_factory = engine_factory or InstallerEngine
         self._discover_ports = discover_ports or (lambda: ())
         self._manifests = tuple(manifests or KNOWN_REFERENCE_ARTIFACTS)
-        self._artifact_source = artifact_source or self._missing_artifact
+        self._artifact_source = artifact_source
         self._backup_dir = str(backup_dir or default_backup_root())
         self._ports: list[PortInfo] = []
         self._engine: InstallerEngine | None = None
@@ -129,11 +134,17 @@ class InstallerPanel(QFrame):
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
 
-        self.simulation_notice = QLabel(
+        self.simulation_notice = QLabel(self)
+        self.simulation_notice.setText(
             "SIMULATION ONLY — firmware installation does not read, write, or "
             "erase a real device. USB serial configuration upload is separate "
             "and remains available."
         )
+        if not self._manifests and manifest_load_error() is not None:
+            self.simulation_notice.setText(
+                "No firmware package is available, so installation is disabled: "
+                f"{manifest_load_error()}"
+            )
         self.simulation_notice.setObjectName("installerSimulationNotice")
         self.simulation_notice.setWordWrap(True)
         layout.addWidget(self.simulation_notice)
@@ -208,13 +219,6 @@ class InstallerPanel(QFrame):
         results.addRow("Recovery", self.recovery_label)
         layout.addLayout(results)
 
-    @staticmethod
-    def _missing_artifact(file_name: str) -> bytes:
-        raise FileNotFoundError(
-            f"firmware artifact {file_name!r} is not available; "
-            "configure an artifact source"
-        )
-
     @Slot()
     def refresh_ports(self) -> None:
         if self.is_running:
@@ -260,7 +264,11 @@ class InstallerPanel(QFrame):
             engine = self._engine_factory(
                 backend=self._backend,
                 gate=SafetyGate(),
-                artifact_source=self._artifact_source,
+                artifact_source=(
+                    self._artifact_source
+                    if self._artifact_source is not None
+                    else artifact_source_for_manifest(manifest)
+                ),
                 backup_dir=self._backup_dir,
                 phase_callbacks=phase_callbacks,
                 is_mock=isinstance(self._backend, MockFlashBackend),

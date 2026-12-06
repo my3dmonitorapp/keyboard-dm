@@ -236,16 +236,29 @@ class TestSafetyGate:
     def test_protocol_version_compatibility(self) -> None:
         assert detect_protocol_version(2) == (2, True)
         assert detect_protocol_version(3) == (3, True)
-        assert detect_protocol_version(1) == (1, False)
+        assert detect_protocol_version(1) == (1, True)
         assert detect_protocol_version(0) == (0, False)
         assert detect_protocol_version(256) == (0, False)
 
     def test_bad_protocol_version_after_flash(self, c3_env) -> None:
         _, engine, manifest = c3_env
-        engine._reconnect_probe = lambda port: 1
+        engine._reconnect_probe = lambda port: 0
         outcome = engine.run(PORT, manifest)
         assert outcome.state == InstallerState.ERROR
         assert "protocol" in outcome.message
+
+    def test_silent_reconnect_is_done_with_warning(self, c3_env) -> None:
+        _, engine, manifest = c3_env
+
+        def silent(_port):
+            raise TimeoutError("device stayed silent")
+
+        engine._reconnect_probe = silent
+        outcome = engine.run(PORT, manifest)
+        assert outcome.state == InstallerState.DONE
+        assert outcome.protocol_version is None
+        assert outcome.warnings and "written and verified" in outcome.warnings[0]
+        assert not outcome.reconnect_verified
 
 
 class TestCancellation:

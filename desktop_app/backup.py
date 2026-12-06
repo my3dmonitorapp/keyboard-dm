@@ -136,9 +136,7 @@ class BackupService:
             raise BackupError("chip flash size is zero or invalid")
 
         def _read_at(offset: int, n: int) -> bytes:
-            # backend.read_flash reads from 0; simulate offset reads by
-            # reading the window (mock/real adapters both support this)
-            return self._backend.read_flash(port, offset + n)[offset:offset + n]
+            return self._backend.read_flash(port, n, offset=offset)
 
         self._backend_charged_for_read(port)
         digest, data = chunked_sha256(_read_at, size, progress=progress)

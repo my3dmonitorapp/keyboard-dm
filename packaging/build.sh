@@ -34,6 +34,7 @@ rm -f -- "${DIST_DIR}/KeyboardDM" "${DIST_DIR}/VERSION.txt" \
     --onefile \
     --name KeyboardDM \
     --paths "${REPO_ROOT}" \
+    --add-data "${REPO_ROOT}/firmware/artifacts:firmware/artifacts" \
     --distpath "${DIST_DIR}" \
     --workpath "${BUILD_ROOT}/work" \
     --specpath "${BUILD_ROOT}/spec" \

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -18,6 +19,7 @@ from desktop_app.esptool_adapter import (
     PortInfo,
     RealFlashBackend,
     check_compatibility,
+    normalize_chip_family,
 )
 
 PORT = PortInfo("/dev/ttyUSB75")
@@ -122,8 +124,119 @@ class TestRealBackendGate:
         with pytest.raises(FlashDeniedError):
             b.erase_flash(PORT)
 
-    def test_authorized_still_unimplemented(self) -> None:
-        b = RealFlashBackend()
-        b.authorize("test-token")
-        with pytest.raises(FlashBackendError):
-            b.write_flash(PORT, [(0, b"")])
+
+
+class FakeRunner:
+    def __init__(self, *, stdout: str = "", stderr: str = "", returncode: int = 0):
+        self.stdout = stdout
+        self.stderr = stderr
+        self.returncode = returncode
+        self.calls: list[tuple[list[str], dict]] = []
+
+    def __call__(self, command, **kwargs):
+        command = list(command)
+        self.calls.append((command, kwargs))
+        if "read_flash" in command and self.returncode == 0:
+            index = command.index("read_flash")
+            size = int(command[index + 2], 0)
+            offset = int(command[index + 1], 0)
+            with open(command[index + 3], "wb") as handle:
+                handle.write(bytes((offset + item) % 256 for item in range(size)))
+        return subprocess.CompletedProcess(
+            command, self.returncode, self.stdout, self.stderr
+        )
+
+
+FLASH_ID_OUTPUT = """esptool.py v4.8.1
+Chip is ESP32-C3 (QFN32) (revision v0.4)
+Features: WiFi, BLE, Embedded Flash 4MB
+Crystal is 40MHz
+Device: 0x6014
+Detected flash size: 4MB
+Flash mode: dio
+"""
+
+
+class TestRealBackendCommands:
+    def test_normalize_real_esptool_names(self) -> None:
+        assert normalize_chip_family("ESP32-C3") == ChipFamily.ESP32_C3
+        assert normalize_chip_family("ESP32-C3 (QFN32)") == ChipFamily.ESP32_C3
+        assert normalize_chip_family("esp32c3") == ChipFamily.ESP32_C3
+        assert normalize_chip_family("ESP32") == ChipFamily.ESP32
+
+    def test_flash_id_command_and_parsing(self) -> None:
+        runner = FakeRunner(stdout=FLASH_ID_OUTPUT)
+        backend = RealFlashBackend(runner=runner)
+        info = backend.chip_info(PORT)
+        command, kwargs = runner.calls[0]
+        assert command[:3] == [os.sys.executable, "-m", "esptool"]
+        assert command[-5:] == ["--port", PORT.device, "--chip", "auto", "flash_id"]
+        assert kwargs["capture_output"] and kwargs["text"]
+        assert info.chip_name == "ESP32-C3 (QFN32)"
+        assert info.revision == 4
+        assert info.features == ("WiFi", "BLE", "Embedded Flash 4MB")
+        assert info.flash_size_bytes == 4 * 1024 * 1024
+        assert info.flash_frequency == "40m"
+        assert info.flash_mode == "dio"
+
+    def test_offset_read_command_and_bytes(self) -> None:
+        runner = FakeRunner()
+        backend = RealFlashBackend(runner=runner)
+        backend.authorize("test")
+        result = backend.read_flash(PORT, 16, offset=0x2000)
+        command = runner.calls[0][0]
+        index = command.index("read_flash")
+        assert command[index + 1:index + 3] == ["0x2000", "0x10"]
+        assert result == bytes((0x2000 + item) % 256 for item in range(16))
+
+    def test_write_command_has_all_images_and_flash_parameters(self) -> None:
+        runner = FakeRunner()
+        progress = []
+        backend = RealFlashBackend(runner=runner)
+        backend.authorize("test")
+        backend.write_flash(
+            PORT,
+            [(0, b"boot"), (0x10000, b"app")],
+            lambda *args: progress.append(args),
+            flash_mode="dio",
+            flash_freq="80m",
+            flash_size="4MB",
+        )
+        command = runner.calls[0][0]
+        assert "erase_flash" not in command and "--erase-all" not in command
+        assert command[command.index("write_flash") + 1:command.index("write_flash") + 7] == [
+            "--flash_mode", "dio", "--flash_freq", "80m", "--flash_size", "4MB"
+        ]
+        assert "0x0" in command and "0x10000" in command
+        assert [item[:2] for item in progress] == [(1, 2), (2, 2)]
+
+    def test_erase_command(self) -> None:
+        runner = FakeRunner()
+        backend = RealFlashBackend(runner=runner)
+        backend.authorize("test")
+        backend.erase_flash(PORT)
+        assert runner.calls[0][0][-1] == "erase_flash"
+
+    def test_missing_esptool_error(self) -> None:
+        def missing(*args, **kwargs):
+            raise FileNotFoundError("python")
+
+        with pytest.raises(FlashBackendError, match="not installed"):
+            RealFlashBackend(runner=missing).chip_info(PORT)
+
+        module_missing = FakeRunner(stderr="No module named esptool", returncode=1)
+        with pytest.raises(FlashBackendError, match="not installed"):
+            RealFlashBackend(runner=module_missing).chip_info(PORT)
+
+    def test_bootloader_no_response_error(self) -> None:
+        runner = FakeRunner(stderr="A fatal error occurred: Failed to connect: No serial data received.", returncode=2)
+        with pytest.raises(FlashBackendError, match="ROM bootloader") as exc_info:
+            RealFlashBackend(runner=runner).chip_info(PORT)
+        assert "No serial data received" in str(exc_info.value)
+
+    def test_mid_write_error_is_actionable(self) -> None:
+        runner = FakeRunner(stderr="serial link stopped", returncode=2)
+        backend = RealFlashBackend(runner=runner)
+        backend.authorize("test")
+        with pytest.raises(FlashBackendError, match="partially written"):
+            backend.write_flash(PORT, [(0, b"boot")])

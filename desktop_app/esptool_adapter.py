@@ -10,6 +10,11 @@ inert until an explicit operator authorization (F4) is provided.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
 from typing import Any, Callable, Protocol, runtime_checkable
 
 from .manifest import ChipFamily, FLASH_SIZES_BYTES
@@ -77,12 +82,15 @@ class FlashBackend(Protocol):
     """
 
     def chip_info(self, port: PortInfo) -> EsptoolChipInfo: ...
-    def read_flash(self, port: PortInfo, size: int) -> bytes: ...
+    def read_flash(self, port: PortInfo, size: int, offset: int = 0) -> bytes: ...
     def write_flash(
         self,
         port: PortInfo,
         images: list[tuple[int, bytes]],
         progress: Callable[[int, int, str], None] | None = None,
+        flash_mode: str = "dio",
+        flash_freq: str = "40m",
+        flash_size: str = "4MB",
     ) -> None: ...
     def erase_flash(self, port: PortInfo) -> None: ...
 
@@ -100,7 +108,9 @@ _CHIP_NAME_TO_FAMILY = {
 def normalize_chip_family(chip_name: str) -> str | None:
     """Return the manifest chip-family string for an esptool chip name,
     or None when the chip is not supported."""
-    return _CHIP_NAME_TO_FAMILY.get(chip_name.strip().lower())
+    normalized = re.sub(r"\s*\(.*$", "", chip_name.strip().lower())
+    normalized = re.sub(r"[^a-z0-9]", "", normalized)
+    return _CHIP_NAME_TO_FAMILY.get(normalized)
 
 
 def check_compatibility(chip: EsptoolChipInfo, manifest) -> list[str]:
@@ -143,12 +153,12 @@ class MockFlashBackend:
             raise FlashBackendError(f"no such port {port.device!r}")
         return self._ports[port.device][0]
 
-    def read_flash(self, port: PortInfo, size: int) -> bytes:
+    def read_flash(self, port: PortInfo, size: int, offset: int = 0) -> bytes:
         if port.device not in self._ports:
             raise FlashBackendError(f"no such port {port.device!r}")
         _, storage = self._ports[port.device]
         out = bytearray(b"\xff" * size)
-        chunk = bytes(storage[:size])
+        chunk = bytes(storage[offset:offset + size])
         out[0 : len(chunk)] = chunk
         return bytes(out)  # unwritten flash reads as 0xFF (erased state)
 
@@ -157,6 +167,9 @@ class MockFlashBackend:
         port: PortInfo,
         images: list[tuple[int, bytes]],
         progress: Callable[[int, int, str], None] | None = None,
+        flash_mode: str = "dio",
+        flash_freq: str = "40m",
+        flash_size: str = "4MB",
     ) -> None:
         if port.device not in self._ports:
             raise FlashBackendError(f"no such port {port.device!r}")
@@ -193,8 +206,20 @@ class RealFlashBackend:
     a token. This gate cannot be bypassed through the normal UI path.
     """
 
-    def __init__(self, esptool_bin: str = "esptool.py") -> None:
-        self._esptool = esptool_bin
+    def __init__(
+        self,
+        *,
+        runner: Callable[..., Any] = subprocess.run,
+        command_prefix: tuple[str, ...] | None = None,
+        timeout: float = 30.0,
+        full_dump_timeout: float = 180.0,
+    ) -> None:
+        """Create a backend; ``runner`` is injectable for hardware-free tests."""
+
+        self._runner = runner
+        self._command_prefix = command_prefix or (sys.executable, "-m", "esptool")
+        self._timeout = timeout
+        self._full_dump_timeout = full_dump_timeout
         self._authorized: bool = False
         self._auth_token: str | None = None
 
@@ -209,28 +234,139 @@ class RealFlashBackend:
             )
 
     def chip_info(self, port: PortInfo) -> EsptoolChipInfo:
-        import subprocess
-
-        proc = subprocess.run(
-            [self._esptool, "--port", port.device, "--chip", "auto",
-             "read_mac"],
-            capture_output=True, text=True, timeout=10
+        proc = self._run(
+            ["--port", port.device, "--chip", "auto", "flash_id"],
+            "identify device",
         )
-        if proc.returncode != 0:
-            raise FlashBackendError(f"esptool read_mac failed: {proc.stderr.strip()}")
-        return EsptoolChipInfo(0, "", 0, (), 0, "", "")
+        output = f"{proc.stdout}\n{proc.stderr}"
+        chip_match = re.search(
+            r"Chip is\s+(.+?)\s+\(revision\s+v?([0-9.]+)\)$",
+            output,
+            re.MULTILINE | re.IGNORECASE,
+        )
+        if chip_match is None:
+            chip_match = re.search(r"Chip is\s+(.+)$", output, re.MULTILINE | re.I)
+        if chip_match is None:
+            raise FlashBackendError("esptool did not report a recognizable chip name")
+        chip_name = chip_match.group(1).strip()
+        revision_text = (
+            chip_match.group(2) if chip_match.lastindex and chip_match.lastindex >= 2 else "0"
+        ) or "0"
+        revision_digits = revision_text.replace(".", "")
+        features_match = re.search(r"^Features:\s*(.+)$", output, re.MULTILINE | re.I)
+        features = tuple(
+            item.strip() for item in (features_match.group(1).split(",") if features_match else [])
+            if item.strip()
+        )
+        size_match = re.search(r"Detected flash size:\s*([0-9]+)\s*(KB|MB)", output, re.I)
+        if size_match is None:
+            raise FlashBackendError("esptool did not report the detected flash size")
+        multiplier = 1024 if size_match.group(2).upper() == "KB" else 1024 * 1024
+        id_match = re.search(r"(?:Chip ID|Device):\s*(0x[0-9a-f]+|[0-9]+)", output, re.I)
+        freq_match = re.search(r"(?:Crystal is|Flash frequency:)\s*([0-9]+)\s*MHz", output, re.I)
+        mode_match = re.search(r"Flash (?:mode|type(?: set in eFuse)?):\s*([a-z0-9]+)", output, re.I)
+        return EsptoolChipInfo(
+            int(id_match.group(1), 0) if id_match else 0,
+            chip_name,
+            int(revision_digits) if revision_digits else 0,
+            features,
+            int(size_match.group(1)) * multiplier,
+            f"{freq_match.group(1)}m" if freq_match else "",
+            mode_match.group(1).lower() if mode_match else "",
+        )
 
-    def read_flash(self, port: PortInfo, size: int) -> bytes:
+    def read_flash(self, port: PortInfo, size: int, offset: int = 0) -> bytes:
         self._require_auth("read_flash")
-        raise FlashBackendError("not implemented in F3 (read-only gate enforced)")
+        if size < 0 or offset < 0:
+            raise ValueError("flash offset and size must be non-negative")
+        with tempfile.TemporaryDirectory(prefix="kbdm-read-") as temp_dir:
+            output = Path(temp_dir) / "flash.bin"
+            timeout = self._full_dump_timeout if size >= 4 * 1024 * 1024 else self._timeout
+            self._run(
+                ["--port", port.device, "--chip", "auto", "read_flash",
+                 hex(offset), hex(size), str(output)],
+                "read flash",
+                timeout=timeout,
+            )
+            try:
+                data = output.read_bytes()
+            except FileNotFoundError as exc:
+                raise FlashBackendError("esptool completed without producing a flash dump") from exc
+        if len(data) != size:
+            raise FlashBackendError(
+                f"flash dump is incomplete: received {len(data)} of {size} bytes"
+            )
+        return data
 
     def write_flash(
         self, port: PortInfo, images: list[tuple[int, bytes]],
-        progress: Callable[[int, int, str], None] | None = None
+        progress: Callable[[int, int, str], None] | None = None,
+        flash_mode: str = "dio",
+        flash_freq: str = "40m",
+        flash_size: str = "4MB",
     ) -> None:
         self._require_auth("write_flash")
-        raise FlashBackendError("not implemented in F3 (read-only gate enforced)")
+        with tempfile.TemporaryDirectory(prefix="kbdm-write-") as temp_dir:
+            args = ["--port", port.device, "--chip", "auto", "write_flash",
+                    "--flash_mode", flash_mode, "--flash_freq", flash_freq,
+                    "--flash_size", flash_size]
+            for index, (offset, data) in enumerate(images):
+                path = Path(temp_dir) / f"image-{index}.bin"
+                path.write_bytes(data)
+                args.extend((hex(offset), str(path)))
+            self._run(args, "write flash", mid_write=True)
+        if progress:
+            for index, (offset, _) in enumerate(images, start=1):
+                progress(index, len(images), f"0x{offset:x}")
 
     def erase_flash(self, port: PortInfo) -> None:
         self._require_auth("erase_flash")
-        raise FlashBackendError("not implemented in F3 (read-only gate enforced)")
+        self._run(
+            ["--port", port.device, "--chip", "auto", "erase_flash"],
+            "erase flash",
+        )
+
+    def _run(
+        self,
+        args: list[str],
+        operation: str,
+        *,
+        timeout: float | None = None,
+        mid_write: bool = False,
+    ) -> Any:
+        command = [*self._command_prefix, *args]
+        try:
+            proc = self._runner(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=self._timeout if timeout is None else timeout,
+            )
+        except (FileNotFoundError, ModuleNotFoundError) as exc:
+            raise FlashBackendError(
+                "esptool is not installed; install esptool>=4.7,<5 in this environment"
+            ) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise FlashBackendError(f"esptool timed out while trying to {operation}") from exc
+        if proc.returncode == 0:
+            return proc
+        detail = "\n".join(
+            part.strip() for part in (getattr(proc, "stdout", ""), getattr(proc, "stderr", ""))
+            if part and part.strip()
+        )
+        lower = detail.lower()
+        if "no module named esptool" in lower:
+            reason = "esptool is not installed; install esptool>=4.7,<5 in this environment"
+        elif "permission denied" in lower or "access is denied" in lower:
+            reason = "permission denied opening the serial port"
+        elif "resource busy" in lower or "device or resource busy" in lower:
+            reason = "serial port is busy (close other applications using it)"
+        elif "no such file" in lower or "could not open port" in lower:
+            reason = "serial port is missing or disconnected"
+        elif "no serial data received" in lower or "failed to connect" in lower:
+            reason = "device did not enter the ROM bootloader (no response)"
+        elif mid_write:
+            reason = "flash write failed before completion; device may be partially written"
+        else:
+            reason = f"could not {operation}"
+        raise FlashBackendError(f"{reason}: {detail or 'esptool exited with an error'}")
